@@ -5,3 +5,15 @@ __pycache__/
 *.db
 *.sqlite
 config.yaml
+
+# Runtime caches, backups, databases and logs (2026-11-20)
+*.bak*
+*.db-wal
+*.db-shm
+*.sqlite3
+*.log
+*.log.*
+logs/
+.pytest_cache/
+.cache/
+# Git cannot filter by size; current files over 5 MiB are listed explicitly below.

@@ -6,6 +6,12 @@ allowed-tools: terminal, read_file, write_file, patch, search_files
 
 # wechat-assistant
 
+## 本机内容工作台接入
+
+本机部署使用 `wechat_source/` 来源模块与统一 API/CLI，分工、结果格式和部署要求见 [INTEGRATION.md](INTEGRATION.md)。微信雷达的独立来源服务运行本模块与 Pi，工作台通过雷达 API 提交定时任务、读取结果，汇总跨来源事件与待办。现有数据与检查点沿用，不另外建立微信分析副本。
+
+本机结果投递到工作台，不推送飞书；待核对线索不能自动确认、自动标已读或转为已接受待办。以下 Hermes/飞书流程为原方案参考，不能据此恢复本机推送或自动确认。
+
 > description: "微信 AI 个人助手：自动从微信聊天中提取待办、日程、干货、热点、技术讨论，推送到飞书"
 
 ## Triggers

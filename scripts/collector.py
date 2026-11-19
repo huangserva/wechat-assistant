@@ -7,6 +7,10 @@ collector.py — 微信消息采集转存（一次性同步命令）
   python3 collector.py --config config.yaml --sync --chatroom ID      # 同步单个群
 """
 import os, sys, json, time, glob, sqlite3, hashlib, re, argparse
+from contextlib import closing, contextmanager
+from pathlib import Path
+import fcntl
+import stat
 import xml.etree.ElementTree as _ET
 from datetime import datetime, timezone, timedelta
 
@@ -31,6 +35,8 @@ def parse_args():
     parser.add_argument('--discover', action='store_true', help='扫描解密DB，自动发现并注册所有群/私聊到 watched_chats')
     parser.add_argument('--recent-hours', type=int, default=24,
                         help='只同步最近N小时内有消息的会话（默认24h，0=全量）')
+    parser.add_argument('--immutable-decrypted', action='store_true',
+                        help='仅用于已验收且无 WAL/SHM/journal 的冻结解密快照；禁止用于活跃库')
     return parser.parse_args()
 
 
@@ -41,6 +47,44 @@ COLLECTOR_DB = ''
 CONTACT_DB = ''
 MSG_DIR = ''
 SELF_WXID = ''
+IMMUTABLE_DECRYPTED = False
+
+
+def _open_decrypted_db(database):
+    """Read sources without creating DBs; only frozen snapshots use immutable.
+
+    mode=ro alone still creates WAL/SHM beside WAL-header databases. The explicit
+    immutable mode is reserved for a verified main-file snapshot with all
+    committed WAL pages already replayed. Default readers must keep seeing WAL.
+    """
+    path = Path(database).absolute()
+    uri = path.as_uri() + '?mode=ro'
+    if IMMUTABLE_DECRYPTED:
+        if any(Path(str(path) + suffix).exists() for suffix in ('-wal', '-shm', '-journal')):
+            raise RuntimeError('冻结解密快照含事务伴随文件；拒绝 immutable 读取')
+        uri += '&immutable=1'
+    return sqlite3.connect(uri, uri=True)
+
+
+@contextmanager
+def collector_write_lock(database):
+    """Local importers and the CLI share one nonblocking writer protocol."""
+    directory = os.path.dirname(os.path.abspath(database))
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    path = os.path.join(directory, '.collector-write.lock')
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
+            raise RuntimeError('采集写锁所属用户或类型不符合要求')
+        os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('采集库正在由另一任务更新，本次不写入') from None
+        yield
+    finally:
+        os.close(fd)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -52,7 +96,7 @@ _names = {}
 def load_names():
     global _names
     try:
-        with sqlite3.connect(CONTACT_DB) as conn:
+        with closing(_open_decrypted_db(CONTACT_DB)) as conn:
             conn.text_factory = lambda b: b.decode('utf-8', errors='replace')
             for r in conn.execute("SELECT username, nick_name, remark FROM contact WHERE username != ''"):
                 u, n, rk = r
@@ -89,10 +133,11 @@ except ImportError:
 # collector.db 初始化
 # ═══════════════════════════════════════════════════════════
 def init_db():
-    with sqlite3.connect(COLLECTOR_DB) as conn:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=30000")
-        conn.executescript("""
+    with closing(sqlite3.connect(COLLECTOR_DB)) as conn:
+        with conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.executescript("""
             CREATE TABLE IF NOT EXISTS messages (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 chatroom_id TEXT NOT NULL,
@@ -148,7 +193,7 @@ def _build_full_table_cache(watched_set):
         if db_file.endswith('-wal') or db_file.endswith('-shm'):
             continue
         try:
-            conn = sqlite3.connect(f'file:{db_file}?mode=ro', uri=True)
+            conn = _open_decrypted_db(db_file)
             try:
                 tables = conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'"
@@ -178,7 +223,7 @@ def find_msg_table(chatroom_id):
         if db_file.endswith('-wal') or db_file.endswith('-shm'):
             continue
         try:
-            conn = sqlite3.connect(f'file:{db_file}?mode=ro', uri=True)
+            conn = _open_decrypted_db(db_file)
             try:
                 row = conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
@@ -211,7 +256,7 @@ def _load_name2id(db_path):
         return _n2id_cache[db_path]
     mapping = {}
     try:
-        conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+        conn = _open_decrypted_db(db_path)
         conn.text_factory = lambda b: b.decode('utf-8', errors='replace')
         try:
             has_n2id = conn.execute(
@@ -263,7 +308,7 @@ def sync_one(chatroom_id, last_local_id='0'):
         return 0, last_local_id
 
     try:
-        conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+        conn = _open_decrypted_db(db_path)
         conn.text_factory = lambda b: b.decode('utf-8', errors='replace')
         try:
             cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
@@ -296,66 +341,72 @@ def sync_one(chatroom_id, last_local_id='0'):
     new_lid = last_local_id
     coll = sqlite3.connect(COLLECTOR_DB, timeout=30)
     try:
-        coll.execute("PRAGMA journal_mode=WAL")
-        coll.execute("PRAGMA busy_timeout=30000")
-    except Exception:
-        pass
+        try:
+            coll.execute("PRAGMA journal_mode=WAL")
+            coll.execute("PRAGMA busy_timeout=30000")
+        except Exception:
+            pass
 
-    try:
-        coll.execute("BEGIN")
-        is_dm = '@chatroom' not in chatroom_id and '@im.chatroom' not in chatroom_id
-        for row in rows:
-            lid, _raw_sender, content_raw, msg_time, msg_type = row[0], row[1], row[2], row[3], row[4]
+        try:
+            coll.execute("BEGIN")
+            is_dm = '@chatroom' not in chatroom_id and '@im.chatroom' not in chatroom_id
+            for row in rows:
+                lid, _raw_sender, content_raw, msg_time, msg_type = row[0], row[1], row[2], row[3], row[4]
 
-            if isinstance(content_raw, (bytes, bytearray)):
-                raw_text = decomp(content_raw)
-            else:
-                raw_text = str(content_raw or '')
-
-            _bad = raw_text.count('\ufffd')
-            _ctrl = sum(1 for c in raw_text[:100] if ord(c) < 32 and c not in '\n\r\t')
-            if len(raw_text) > 5 and (_bad / max(len(raw_text), 1) > 0.08 or _ctrl > 5):
-                _TYPE_MAP = {
-                    1: '[📝 文本]', 3: '[🖼️ 图片]', 34: '[🎤 语音]', 43: '[🎥 视频]',
-                    47: '[😄 表情]', 49: '[📎 文件/链接]', 10000: '[💬 系统消息]',
-                    10002: '[📋 合并转发]'
-                }
-                mt = int(msg_type or 1)
-                content = _TYPE_MAP.get(mt, f'[📎 消息类型 {mt}]')
-            else:
-                content = raw_text
-
-            sender = _resolve_sender(_raw_sender, name2id, is_dm, chatroom_id)
-
-            content = content[:2000]
-            lid_str = str(lid)
-            try:
-                coll.execute(
-                    "INSERT OR IGNORE INTO messages(chatroom_id,sender,content,msg_time,local_id,msg_type) VALUES(?,?,?,?,?,?)",
-                    (chatroom_id, sender, content, int(msg_time or 0), lid_str, int(msg_type or 1))
-                )
-                changed = coll.execute("SELECT changes()").fetchone()[0]
-                if changed:
-                    inserted += 1
-                    new_lid = lid_str
+                if isinstance(content_raw, (bytes, bytearray)):
+                    raw_text = decomp(content_raw)
                 else:
-                    exists = coll.execute(
-                        "SELECT 1 FROM messages WHERE chatroom_id=? AND local_id=?",
-                        (chatroom_id, lid_str)
-                    ).fetchone()
-                    if exists:
+                    raw_text = str(content_raw or '')
+
+                _bad = raw_text.count('\ufffd')
+                _ctrl = sum(1 for c in raw_text[:100] if ord(c) < 32 and c not in '\n\r\t')
+                if len(raw_text) > 5 and (_bad / max(len(raw_text), 1) > 0.08 or _ctrl > 5):
+                    _TYPE_MAP = {
+                        1: '[📝 文本]', 3: '[🖼️ 图片]', 34: '[🎤 语音]', 43: '[🎥 视频]',
+                        47: '[😄 表情]', 49: '[📎 文件/链接]', 10000: '[💬 系统消息]',
+                        10002: '[📋 合并转发]'
+                    }
+                    mt = int(msg_type or 1)
+                    content = _TYPE_MAP.get(mt, f'[📎 消息类型 {mt}]')
+                else:
+                    content = raw_text
+
+                sender = _resolve_sender(_raw_sender, name2id, is_dm, chatroom_id)
+
+                content = content[:2000]
+                lid_str = str(lid)
+                try:
+                    coll.execute(
+                        "INSERT OR IGNORE INTO messages(chatroom_id,sender,content,msg_time,local_id,msg_type) VALUES(?,?,?,?,?,?)",
+                        (chatroom_id, sender, content, int(msg_time or 0), lid_str, int(msg_type or 1))
+                    )
+                    changed = coll.execute("SELECT changes()").fetchone()[0]
+                    if changed:
+                        inserted += 1
                         new_lid = lid_str
                     else:
-                        print(f"[sync] write skipped {chatroom_id}:{lid_str}, stopping batch")
-                        break
-            except sqlite3.Error as e:
-                print(f'[sync] write failed {chatroom_id}:{lid_str}: {e}')
-                break
+                        exists = coll.execute(
+                            "SELECT 1 FROM messages WHERE chatroom_id=? AND local_id=?",
+                            (chatroom_id, lid_str)
+                        ).fetchone()
+                        if exists:
+                            new_lid = lid_str
+                        else:
+                            print(f"[sync] write skipped {chatroom_id}:{lid_str}, stopping batch")
+                            break
+                except sqlite3.Error as e:
+                    print(f'[sync] write failed {chatroom_id}:{lid_str}: {e}')
+                    break
+        finally:
+            try:
+                coll.commit()
+            except Exception:
+                new_lid = last_local_id
+            try:
+                coll.close()
+            except Exception:
+                pass
     finally:
-        try:
-            coll.commit()
-        except Exception:
-            new_lid = last_local_id
         try:
             coll.close()
         except Exception:
@@ -398,33 +449,31 @@ def discover_chatrooms():
     session_db = os.path.join(dec_root, 'session', 'session.db')
     if os.path.exists(session_db):
         try:
-            conn = sqlite3.connect(f'file:{session_db}?mode=ro', uri=True)
-            conn.text_factory = lambda b: b.decode('utf-8', errors='replace')
-            # session 表通常有 username 字段
-            for tbl in ['SessionTable', 'session', 'Session']:
-                try:
-                    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
-                    name_col = next((c for c in ['userName', 'username', 'strUsrName'] if c in cols), None)
-                    if name_col:
-                        rows = conn.execute(f"SELECT {name_col} FROM {tbl}").fetchall()
-                        for (uid,) in rows:
-                            if uid and not _is_spam(uid):
-                                discovered.add(uid)
-                        break
-                except Exception:
-                    continue
-            conn.close()
+            with closing(_open_decrypted_db(session_db)) as conn:
+                conn.text_factory = lambda b: b.decode('utf-8', errors='replace')
+                # session 表通常有 username 字段
+                for tbl in ['SessionTable', 'session', 'Session']:
+                    try:
+                        cols = [r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
+                        name_col = next((c for c in ['userName', 'username', 'strUsrName'] if c in cols), None)
+                        if name_col:
+                            rows = conn.execute(f"SELECT {name_col} FROM {tbl}").fetchall()
+                            for (uid,) in rows:
+                                if uid and not _is_spam(uid):
+                                    discovered.add(uid)
+                            break
+                    except Exception:
+                        continue
         except Exception as e:
             print(f'[discover] session.db 读取失败: {e}')
 
     if os.path.exists(CONTACT_DB):
         try:
-            conn = sqlite3.connect(f'file:{CONTACT_DB}?mode=ro', uri=True)
-            conn.text_factory = lambda b: b.decode('utf-8', errors='replace')
-            rows = conn.execute(
-                "SELECT username, nick_name, remark FROM contact WHERE username != '' AND username NOT LIKE 'gh_%'"
-            ).fetchall()
-            conn.close()
+            with closing(_open_decrypted_db(CONTACT_DB)) as conn:
+                conn.text_factory = lambda b: b.decode('utf-8', errors='replace')
+                rows = conn.execute(
+                    "SELECT username, nick_name, remark FROM contact WHERE username != '' AND username NOT LIKE 'gh_%'"
+                ).fetchall()
             new_names = 0
             new_groups = 0
             for username, nick_name, remark in rows:
@@ -445,19 +494,20 @@ def discover_chatrooms():
 
     # 注册到 watched_chats
     added = 0
-    with sqlite3.connect(COLLECTOR_DB, timeout=30) as conn:
-        for cid in discovered:
-            name = get_name(cid)
-            try:
-                conn.execute(
-                    "INSERT OR IGNORE INTO watched_chats(chatroom_id, chatroom_name) VALUES(?, ?)",
-                    (cid, name)
-                )
-                if conn.execute("SELECT changes()").fetchone()[0]:
-                    added += 1
-            except Exception:
-                pass
-        conn.commit()
+    with closing(sqlite3.connect(COLLECTOR_DB, timeout=30)) as conn:
+        with conn:
+            for cid in discovered:
+                name = get_name(cid)
+                try:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO watched_chats(chatroom_id, chatroom_name) VALUES(?, ?)",
+                        (cid, name)
+                    )
+                    if conn.execute("SELECT changes()").fetchone()[0]:
+                        added += 1
+                except Exception:
+                    pass
+            conn.commit()
 
     total = len(discovered)
     groups = sum(1 for c in discovered if '@chatroom' in c)
@@ -479,7 +529,7 @@ def _get_recent_chats(watched_set, hours=24):
         return None
 
     try:
-        conn = sqlite3.connect(f'file:{session_db}?mode=ro', uri=True)
+        conn = _open_decrypted_db(session_db)
         conn.text_factory = lambda b: b.decode('utf-8', errors='replace')
         try:
             # 获取最近活跃的会话
@@ -507,25 +557,29 @@ def run_sync(chatroom_filter=None, auto_discover=True, recent_hours=24):
     recent_hours: 只同步最近 N 小时内有消息的会话（基于 session.db）。
                   0 表示同步全部（全量模式，仅用于首次或调试）。
     """
-    with sqlite3.connect(COLLECTOR_DB) as conn:
-        watched = conn.execute("SELECT chatroom_id FROM watched_chats").fetchall()
+    with closing(sqlite3.connect(COLLECTOR_DB)) as conn:
+        with conn:
+            watched = conn.execute("SELECT chatroom_id FROM watched_chats").fetchall()
 
     # 首次运行自动发现（--chatroom 也触发，确保目标在 watched_chats 中）
     if not watched and auto_discover:
         if chatroom_filter:
-            with sqlite3.connect(COLLECTOR_DB, timeout=30) as conn:
-                conn.execute(
-                    "INSERT OR IGNORE INTO watched_chats(chatroom_id, chatroom_name) VALUES(?, ?)",
-                    (chatroom_filter, get_name(chatroom_filter))
-                )
-                conn.commit()
-            with sqlite3.connect(COLLECTOR_DB) as conn:
-                watched = conn.execute("SELECT chatroom_id FROM watched_chats").fetchall()
+            with closing(sqlite3.connect(COLLECTOR_DB, timeout=30)) as conn:
+                with conn:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO watched_chats(chatroom_id, chatroom_name) VALUES(?, ?)",
+                        (chatroom_filter, get_name(chatroom_filter))
+                    )
+                    conn.commit()
+            with closing(sqlite3.connect(COLLECTOR_DB)) as conn:
+                with conn:
+                    watched = conn.execute("SELECT chatroom_id FROM watched_chats").fetchall()
         else:
             print('[sync] watched_chats 为空，自动发现会话...')
             discover_chatrooms()
-            with sqlite3.connect(COLLECTOR_DB) as conn:
-                watched = conn.execute("SELECT chatroom_id FROM watched_chats").fetchall()
+            with closing(sqlite3.connect(COLLECTOR_DB)) as conn:
+                with conn:
+                    watched = conn.execute("SELECT chatroom_id FROM watched_chats").fetchall()
 
     if not watched:
         print('[sync] 没有要同步的会话。请先运行 --discover 或手动添加。')
@@ -563,8 +617,9 @@ def run_sync(chatroom_filter=None, auto_discover=True, recent_hours=24):
         print('[sync] 没有最近活跃的会话需要同步。')
         return 0
 
-    with sqlite3.connect(COLLECTOR_DB) as conn:
-        states = dict(conn.execute("SELECT chatroom_id, last_local_id FROM sync_state").fetchall())
+    with closing(sqlite3.connect(COLLECTOR_DB)) as conn:
+        with conn:
+            states = dict(conn.execute("SELECT chatroom_id, last_local_id FROM sync_state").fetchall())
 
     total_inserted = 0
     start_time = time.time()
@@ -580,11 +635,12 @@ def run_sync(chatroom_filter=None, auto_discover=True, recent_hours=24):
             n, new_lid = sync_one(cid, last)
             progressed = new_lid != last
             if progressed:
-                with sqlite3.connect(COLLECTOR_DB, timeout=30) as conn:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO sync_state(chatroom_id,last_local_id,last_sync_at) VALUES(?,?,strftime('%s','now'))",
-                        (cid, new_lid)
-                    )
+                with closing(sqlite3.connect(COLLECTOR_DB, timeout=30)) as conn:
+                    with conn:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO sync_state(chatroom_id,last_local_id,last_sync_at) VALUES(?,?,strftime('%s','now'))",
+                            (cid, new_lid)
+                        )
                 chat_total += n
                 last = new_lid
             if not progressed:
@@ -619,15 +675,21 @@ if __name__ == '__main__':
 
     COLLECTOR_DB = cfg['collector_db']
     SELF_WXID = cfg.get('self_wxid', '')
+    IMMUTABLE_DECRYPTED = args.immutable_decrypted
     dec = cfg['decrypted_dir']
     MSG_DIR = os.path.join(dec, 'message')  # decrypt_db.py 输出目录
     CONTACT_DB = os.path.join(dec, 'contact', 'contact.db')
 
-    init_db()
-    load_names()
+    try:
+        with collector_write_lock(COLLECTOR_DB):
+            init_db()
+            load_names()
 
-    if args.discover:
-        discover_chatrooms()
+            if args.discover:
+                discover_chatrooms()
 
-    if args.sync:
-        run_sync(chatroom_filter=args.chatroom, recent_hours=args.recent_hours)
+            if args.sync:
+                run_sync(chatroom_filter=args.chatroom, recent_hours=args.recent_hours)
+    except RuntimeError as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(3)
