@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS push_feedback(id INTEGER PRIMARY KEY,push_time TEXT,p
 
 def _contains(words): return '('+' OR '.join("instr(d.body,'"+w+"')>0" for w in words)+')'
 CHAT_SQL = "coalesce(json_extract(d.provenance,'$.chatroom_id'),'')"
-OWN_SQL = "(json_extract(d.provenance,'$.is_self')=1 OR json_extract(d.provenance,'$.sender')='__self__')"
+OWN_SQL = "(coalesce(json_extract(d.provenance,'$.is_self')=1,0) OR coalesce(json_extract(d.provenance,'$.sender')='__self__',0))"
 BUSINESS_SQL = _contains(BUSINESS_WORDS)
 SIGNAL_SQL = '('+OWN_SQL+" OR instr(d.body,'http://')>0 OR instr(d.body,'https://')>0 OR "+BUSINESS_SQL+' OR '+_contains(TECH_WORDS)+')'
 LOW_SIGNAL_SQL = '('+CHAT_SQL+' IN (SELECT value FROM json_each(?)) AND NOT '+SIGNAL_SQL+')'
@@ -121,21 +121,34 @@ class RadarPipeline:
         return list(LOW_SIGNAL_CHATS if chats is None else chats)
 
     @staticmethod
-    def queue(since,low_signal,by_id=False):
-        # A version checkpointed by any model under this policy is done; switching
-        # models must not replay the whole history since radar_since.
-        # by_id: the caller adds an id list; unary plus keeps the planner on the
-        # primary key instead of scanning documents_source_date.
+    def unprocessed(since,by_id=False,quarantine=True):
+        # All models share a version checkpoint under the radar policy.
         scope="+d.source='wechat' AND +d.kind='wechat' AND +d.modified>=?" if by_id else "d.source='wechat' AND d.kind='wechat' AND d.modified>=?"
-        base="""FROM kb.documents d LEFT JOIN quarantined q ON q.document_id=d.id AND q.hash=d.hash
-            WHERE """+scope+""" AND q.document_id IS NULL
-            AND NOT EXISTS (SELECT 1 FROM analyzed a WHERE a.document_id=d.id AND a.hash=d.hash AND a.policy=?)
-            AND NOT """+LOW_SIGNAL_SQL
-        return base,(since,POLICY,encoded(low_signal))
+        base="FROM kb.documents d "
+        if quarantine:base+="LEFT JOIN quarantined q ON q.document_id=d.id AND q.hash=d.hash "
+        base+="WHERE "+scope
+        if quarantine:base+=" AND q.document_id IS NULL"
+        base+=" AND NOT EXISTS (SELECT 1 FROM analyzed a WHERE a.document_id=d.id AND a.hash=d.hash AND a.policy=?)"
+        return base,(since,POLICY)
+
+    @staticmethod
+    def queue(since,low_signal,by_id=False):
+        base,params=RadarPipeline.unprocessed(since,by_id)
+        return base+' AND NOT '+LOW_SIGNAL_SQL,params+(encoded(low_signal),)
+
+    @staticmethod
+    def coverage(db,since,low_signal):
+        # Publish and the read-only status API must use the same live definition.
+        quarantine=bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quarantined'").fetchone())
+        base,params=RadarPipeline.unprocessed(since,quarantine=quarantine)
+        total,held=db.execute('SELECT COUNT(*),coalesce(SUM('+LOW_SIGNAL_SQL+'),0) '+base,
+                              (encoded(low_signal),)+params).fetchone()
+        return total-held,held
 
     def pending(self,task,model):
         # Never re-send earlier days implicitly. Task persists its explicit start.
         since=task['radar_since'];low=self.low_signal_chats(task)
+        self.since=since;self.low_signal=low
         recent=(datetime.now(timezone.utc)-timedelta(hours=RECENT_HOURS)).isoformat(timespec='seconds')
         with self.db() as db:
             db.execute('ATTACH DATABASE ? AS kb',(self.store.knowledge.path.as_uri()+'?mode=ro',))
@@ -190,7 +203,14 @@ class RadarPipeline:
 
     def prepare(self,docs,max_refs=None):
         pipeline=self.store.clue_pipeline
-        context=pipeline.conversation_context(docs)
+        def allowed(d):
+            provenance=d['provenance']
+            own=provenance.get('is_self')==1 or provenance.get('sender')=='__self__'
+            return provenance.get('chatroom_id') not in self.low_signal or has_signal(d['body'],own)
+        # Apply before refs/catalog/material are built, including caller-supplied docs.
+        docs=[d for d in docs if allowed(d)]
+        if not docs:return [],{},{}
+        context=[d for d in pipeline.conversation_context(docs) if allowed(d)]
         # Scope applies to context too; no implicit prior-day historical replay.
         context=sorted([d for d in context if d['modified']>=self.since],key=lambda d:min(abs((datetime.fromisoformat(d['modified'])-datetime.fromisoformat(n['modified'])).total_seconds()) for n in docs))[:8]
         material=docs+context;refs=pipeline.evidence_refs(material)
@@ -381,10 +401,10 @@ class RadarPipeline:
                 'stats':{'total_analyzed':own_count,'last_analysis_date':max(e['day'] for r in rows if r['kind']=='profile' for e in r['evidence'])},'scope':'仅本人消息的定性推断，引用可核对；不是客观人格评估'})
         with self.db() as db:
             db.execute('ATTACH DATABASE ? AS kb',(self.store.knowledge.path.as_uri()+'?mode=ro',))
-            unanalyzed,held=db.execute("SELECT COUNT(*),coalesce(SUM("+LOW_SIGNAL_SQL+"),0) FROM kb.documents d WHERE d.source='wechat' AND d.kind='wechat' AND d.modified>=? AND NOT EXISTS (SELECT 1 FROM analyzed a WHERE a.document_id=d.id AND a.hash=d.hash AND a.policy=?)",(encoded(self.low_signal),self.since,POLICY)).fetchone()
+            pending,held=self.coverage(db,self.since,self.low_signal)
         demoted_topics=sum(t['demoted'] for t in topics.values())
-        atomic(self.root/'analysis-status.json',{'policy':POLICY,'model':self.model,'since':self.since,'updated_at':clock(),'analyzed_versions':count,'pending_versions':unanalyzed-held,
-            'low_signal_held':held,'low_signal_chats':len(self.low_signal),'demoted_topics':demoted_topics,'recent_first_hours':RECENT_HOURS,
+        atomic(self.root/'analysis-status.json',{'policy':POLICY,'model':self.model,'since':self.since,'updated_at':clock(),'analyzed_versions':count,'pending_versions':pending,
+            'low_signal_held':held,'low_signal_chats':len(self.low_signal),'low_signal_chat_ids':list(self.low_signal),'demoted_topics':demoted_topics,'recent_first_hours':RECENT_HOURS,
             'low_signal_scope':'低信号群的普通聊天只留原文、不送模型；本人、链接、商务/技术消息照常分析；近 '+str(RECENT_HOURS)+' 小时消息优先','findings':len(rows),'topics':len(topics),'knowledge':sum(r['kind']=='knowledge' for r in rows),'profile':sum(r['kind']=='profile' for r in rows),'scope':'新增分析仅限任务起点之后的缓存；此前验证过的工作台结果在本机复用，不重发模型；不代表全微信覆盖'})
         if include_links:self.publish_links()
         self.publish_accepted_actions()

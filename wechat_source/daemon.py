@@ -19,10 +19,10 @@ from .event_catalog import catalog, validate_task
 from .orchestration import Orchestrator
 
 
-# Clues and radar share one serial queue. Time a job spends waiting behind the
-# other kind is not analysis time: its budget starts when it actually runs, but
-# it never runs later than this past the scheduler's own limit. The workbench
-# waits the same extra amount (scheduled_tasks.SOURCE_QUEUE_WAIT).
+# Clues and radar share one serial queue. Starts within this window after claim
+# retain the full timeout. Later starts receive a reduced budget, until the
+# absolute ceiling claim + timeout + QUEUE_WAIT_LIMIT. The workbench waits for
+# that same total wall clock ceiling (scheduled_tasks.SOURCE_QUEUE_WAIT).
 QUEUE_WAIT_LIMIT=1800
 # While this many radar messages are still pending, a queued radar job runs
 # first and a clues job yields after CLUE_SHARE_SECONDS, so the radar backlog
@@ -206,7 +206,7 @@ class Jobs:
 
     def run_job(self,row,cancel):
         task=json.loads(row['task'])
-        # Legacy queued jobs also retain their original creation budget.
+        # Legacy jobs use creation as the start of the same total wall clock ceiling.
         expires=task.get('execution_deadline_at',datetime.fromisoformat(row['created_at']).timestamp()+task['timeout'])
         if row['kind'] in ('clues','radar'):
             remaining=min(task['timeout'],expires+QUEUE_WAIT_LIMIT-time.time())

@@ -203,6 +203,7 @@ class ResultReader:
             try:
                 with self.db(ledger) as db, self.db('knowledge/knowledge.db') as kb:
                     processed = db.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0]
+                    low_signal_held = None
                     quarantined = None  # only the radar stage can hold batches out of replay
                     if name == 'clues':
                         progress = db.execute('SELECT data FROM progress WHERE id=1').fetchone()
@@ -221,18 +222,15 @@ class ResultReader:
                         progress = None
                         if since and model:
                             db.execute('ATTACH DATABASE ? AS kb', ((self.workspace / 'knowledge/knowledge.db').as_uri() + '?mode=ro',))
-                            # A quarantined batch is held out of the replay, so it is not
-                            # counted as pending; it is reported separately instead.
-                            held = ('LEFT JOIN quarantined q ON q.document_id=d.id AND q.hash=d.hash '
-                                    if db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='quarantined'").fetchone() else '')
-                            pending = db.execute("SELECT COUNT(*) FROM kb.documents d LEFT JOIN analyzed a ON a.document_id=d.id AND a.hash=d.hash AND a.model=? AND a.policy=? "
-                                + held + "WHERE d.source='wechat' AND d.kind='wechat' AND d.modified>=? AND a.document_id IS NULL"
-                                + (' AND q.document_id IS NULL' if held else ''), (model, receipt['policy'], since)).fetchone()[0]
-                            quarantined = db.execute('SELECT COUNT(*) FROM quarantined').fetchone()[0] if held else 0
+                            from .wechat_radar_pipeline import RadarPipeline
+                            low_signal=RadarPipeline.low_signal_chats({'radar_low_signal_chats':receipt.get('low_signal_chat_ids')})
+                            pending,low_signal_held=RadarPipeline.coverage(db,since,low_signal)
+                            quarantined = db.execute('SELECT COUNT(*) FROM quarantined').fetchone()[0] if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quarantined'").fetchone() else 0
                     latest = kb.execute("SELECT MAX(modified) FROM documents WHERE source='wechat' AND kind='wechat'").fetchone()[0]
                 stages[name] = {'available': True, 'processed_versions': processed,
                                 'pending_versions': pending, 'has_pending': None if pending is None else pending > 0,
                                 'quarantined_versions': quarantined,
+                                'low_signal_held': low_signal_held,
                                 'since': since, 'model': model, 'cache_latest_time': latest,
                                 'progress': progress, 'receipt': receipt}
             except (Unavailable, OSError, ValueError, KeyError):
