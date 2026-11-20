@@ -184,6 +184,16 @@ class Jobs:
         except (OSError,ValueError,AttributeError):return False
         return type(pending) is int and pending>=RADAR_BACKLOG_VERSIONS
 
+    def fresh_clue_backlog(self,row,task,config):
+        clues=getattr(getattr(self.runtime,'source',None),'clues',None)
+        if not clues or not hasattr(clues,'_intake_query'):return False
+        # Use the same source-owned eligibility as analysis, including parked
+        # retries and claimed grants. This also works with the pre-R5 pipeline.
+        with clues.db() as db:
+            cte,params,_=clues._intake_query(db,ready_only=True,model=config['model'],run_id=row['id'],
+                manual=task.get('execution_trigger')=='manual')
+            return bool(db.execute(cte+'SELECT 1 FROM intake WHERE lane=0 LIMIT 1',params).fetchone())
+
     def loop(self):
         while not self.stop.wait(.2):
             with self.lock,self.db() as db:
@@ -210,15 +220,17 @@ class Jobs:
         expires=task.get('execution_deadline_at',datetime.fromisoformat(row['created_at']).timestamp()+task['timeout'])
         if row['kind'] in ('clues','radar'):
             remaining=min(task['timeout'],expires+QUEUE_WAIT_LIMIT-time.time())
-            if row['kind']=='clues' and self.radar_backlog():remaining=min(remaining,CLUE_SHARE_SECONDS)
         else:
             remaining=min(task['timeout'],expires-time.time())
         if cancel.is_set():
             return 'cancelled',None,json.dumps({'state':'排队期间停止，本批未发送','error_kind':'cancelled','has_more':True,'format':{},'dropped_items':{}},ensure_ascii=False)
         if remaining<=0:
             return 'timeout',None,json.dumps({'state':'调度绝对期限已到；排队任务未发送，检查点保留，下轮继续','error_kind':'queue_expired','has_more':True,'format':{},'dropped_items':{}},ensure_ascii=False)
-        deadline=time.monotonic()+remaining
+        started=time.monotonic()
+        deadline=started+remaining
         config=self.model(task)
+        if row['kind']=='clues' and self.radar_backlog() and not self.fresh_clue_backlog(row,task,config):
+            deadline=min(deadline,started+CLUE_SHARE_SECONDS)
         if time.monotonic()>=deadline:
             return 'timeout',None,json.dumps({'state':'准备模型期间绝对期限已到，本批未发送','error_kind':'queue_expired','has_more':True,'format':{},'dropped_items':{}},ensure_ascii=False)
         if row['kind']=='source_events':return self.orchestra.execute(row['id'],task,cancel,config,deadline)
