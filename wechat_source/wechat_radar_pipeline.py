@@ -82,7 +82,9 @@ def atomic(path,value):
     path.parent.mkdir(parents=True,mode=0o700,exist_ok=True)
     temporary=path.with_name('.'+path.name+'.tmp')
     try:
-        with temporary.open('w') as f: f.write(encoded(value));f.flush()
+        with temporary.open('w') as f:
+            json.dump(value,f,ensure_ascii=False,sort_keys=True)
+            f.flush()
         temporary.chmod(0o600);temporary.replace(path)
     finally:temporary.unlink(missing_ok=True)
 
@@ -198,7 +200,7 @@ class RadarPipeline:
 
     def backlog_candidates(self,db,since,low):
         base,params=self.queue(since,low)
-        rows=db.execute('SELECT d.id,d.modified,'+CHAT_SQL+' AS chat '+base+' ORDER BY '+PRIORITY_SQL+',d.modified DESC,d.id DESC',params).fetchall()
+        rows=db.execute('SELECT d.id,d.modified,'+CHAT_SQL+' AS chat '+base+' ORDER BY '+PRIORITY_SQL+',d.modified DESC,d.id DESC',params)
         return [(r['id'],r['modified'],r['chat'],datetime.fromisoformat(r['modified'].replace('Z','+00:00')).timestamp()) for r in rows]
 
     def prepare(self,docs,max_refs=None):
@@ -346,13 +348,18 @@ class RadarPipeline:
     def publish(self, *, include_links=True):
         """Rebuild only pipeline-owned compatibility DB; never edit source DBs."""
         with self.db() as db:
-            rows=[{**dict(r),'evidence':json.loads(r['evidence']),'tags':json.loads(r['tags'])} for r in db.execute('SELECT * FROM findings ORDER BY created_at,id')]
+            findings=knowledge=profile=0
+            created=latest_profile_day=None
+            own_ids=set()
             now=int(time.time());topics={};groups={};dimensions={d:{'conclusions':[]} for d in DIMENSIONS};digests={};threads={}
             low=set(self.low_signal)
             for table in ['trending_topics','knowledge_items','tag_index','tech_highlights','digests','profile_snapshots','radar_topics']:
                 db.execute('DELETE FROM '+table)
-            for item in rows:
-                evidence=item['evidence'];first=evidence[0];name=first.get('chat_name') or first['chatroom_id'];date=first['day']
+            for item in db.execute('SELECT * FROM findings ORDER BY created_at,id'):
+                if not findings:created=item['created_at']
+                findings+=1
+                evidence=json.loads(item['evidence']);tags=json.loads(item['tags'])
+                first=evidence[0];name=first.get('chat_name') or first['chatroom_id'];date=first['day']
                 links=[e['url'] for e in evidence]
                 if item['kind']=='topics':
                     # Counts stay real; only the rank of pure low-signal chatter drops.
@@ -364,9 +371,10 @@ class RadarPipeline:
                     t=threads.setdefault(item['title'],{'title':item['title'],'description':item['summary'],'groups':set(),'days':set(),'timeline':[],'keywords':[],'evidence':[],'demoted':True})
                     t['days'].update(e['day'] for e in evidence);t['groups'].update(e['chatroom_id'] for e in evidence);t['timeline'].append(date+' '+item['summary']);t['evidence'].extend(evidence);t['demoted']=t['demoted'] and demoted
                 elif item['kind']=='knowledge':
+                    knowledge+=1
                     identity=db.execute('INSERT INTO knowledge_items(date,topic,summary,category,source_group,sender,links,tags,tag_count,created_ts) VALUES(?,?,?,?,?,?,?,?,?,?)',
-                        (date,item['title'],item['summary'],item['category'],name,first['sender'],encoded(links),encoded(item['tags']),len(item['tags']),now)).lastrowid
-                    db.executemany('INSERT OR IGNORE INTO tag_index VALUES(?,?,1)',[(identity,t) for t in item['tags']])
+                        (date,item['title'],item['summary'],item['category'],name,first['sender'],encoded(links),encoded(tags),len(tags),now)).lastrowid
+                    db.executemany('INSERT OR IGNORE INTO tag_index VALUES(?,?,1)',[(identity,t) for t in tags])
                     unique={e['document_id']:e for e in evidence};group_ids={e['chatroom_id'] for e in evidence if e['conversation_type']=='group'}
                     db.execute('INSERT INTO tech_highlights(scan_ts,scan_date,category,keyword,count,groups,highlights) VALUES(?,?,?,?,?,?,?)',
                         (now,date,'技术讨论',item['title'],len(unique),len(group_ids),encoded(evidence)))
@@ -377,6 +385,10 @@ class RadarPipeline:
                         g['items']+=1;g['days'].add(date)
                         g['topics'].add(item['title']);g['evidence'].extend(evidence);g['last_updated']=max(g['last_updated'],date)
                 else:
+                    if item['kind']=='profile':
+                        profile+=1
+                        own_ids.update(e['document_id'] for e in evidence)
+                        latest_profile_day=max(latest_profile_day or date,max(e['day'] for e in evidence))
                     dimensions[item['category']]['conclusions'].append({'finding':item['summary'],'confidence':'low','source_count':len({e['document_id'] for e in evidence}),
                         'first_seen':min(e['day'] for e in evidence),'last_seen':max(e['day'] for e in evidence),'evidence':evidence,'model':item['model']})
             for (date,title),item in sorted(topics.items(),key=lambda pair:pair[1]['demoted']):
@@ -391,24 +403,23 @@ class RadarPipeline:
                 for date in {f['last_seen'] for f in value['conclusions']}:
                     db.execute('INSERT INTO profile_snapshots(date,dimension,conclusions) VALUES(?,?,?)',(date,dimension,encoded([f for f in value['conclusions'] if f['last_seen']==date])))
             count=db.execute('SELECT COUNT(*) FROM analyzed').fetchone()[0]
-            own_count=len({e['document_id'] for r in rows if r['kind']=='profile' for e in r['evidence']})
         # File projections are repairable from the transaction above on every run.
         atomic(self.root/'topic_threads.json',[{**{k:x for k,x in v.items() if k!='demoted'},'groups':sorted(v['groups']),'days':len(v['days']),'weight':DEMOTED_WEIGHT if v['demoted'] else 1}
             for v in sorted(threads.values(),key=lambda v:v['demoted'])])
         atomic(self.root/'group_profiles.json',{k:{'core_topics':sorted(v['topics']),'tags':sorted(v['topics'])[:8],'content_style':'已分析知识片段归纳','activity_level':'unknown','stats':{'total_items':v['items'],'active_days':len(v['days'])},'last_updated':v['last_updated'],'evidence':v['evidence']} for k,v in groups.items()})
         if any(v['conclusions'] for v in dimensions.values()):
-            atomic(self.root/'profile'/'servasyy_profile.json',{'version':1,'created':rows[0]['created_at'],'last_updated':clock(),'dimensions':dimensions,
-                'stats':{'total_analyzed':own_count,'last_analysis_date':max(e['day'] for r in rows if r['kind']=='profile' for e in r['evidence'])},'scope':'仅本人消息的定性推断，引用可核对；不是客观人格评估'})
+            atomic(self.root/'profile'/'servasyy_profile.json',{'version':1,'created':created,'last_updated':clock(),'dimensions':dimensions,
+                'stats':{'total_analyzed':len(own_ids),'last_analysis_date':latest_profile_day},'scope':'仅本人消息的定性推断，引用可核对；不是客观人格评估'})
         with self.db() as db:
             db.execute('ATTACH DATABASE ? AS kb',(self.store.knowledge.path.as_uri()+'?mode=ro',))
             pending,held=self.coverage(db,self.since,self.low_signal)
         demoted_topics=sum(t['demoted'] for t in topics.values())
         atomic(self.root/'analysis-status.json',{'policy':POLICY,'model':self.model,'since':self.since,'updated_at':clock(),'analyzed_versions':count,'pending_versions':pending,
             'low_signal_held':held,'low_signal_chats':len(self.low_signal),'low_signal_chat_ids':list(self.low_signal),'demoted_topics':demoted_topics,'recent_first_hours':RECENT_HOURS,
-            'low_signal_scope':'低信号群的普通聊天只留原文、不送模型；本人、链接、商务/技术消息照常分析；近 '+str(RECENT_HOURS)+' 小时消息优先','findings':len(rows),'topics':len(topics),'knowledge':sum(r['kind']=='knowledge' for r in rows),'profile':sum(r['kind']=='profile' for r in rows),'scope':'新增分析仅限任务起点之后的缓存；此前验证过的工作台结果在本机复用，不重发模型；不代表全微信覆盖'})
+            'low_signal_scope':'低信号群的普通聊天只留原文、不送模型；本人、链接、商务/技术消息照常分析；近 '+str(RECENT_HOURS)+' 小时消息优先','findings':findings,'topics':len(topics),'knowledge':knowledge,'profile':profile,'scope':'新增分析仅限任务起点之后的缓存；此前验证过的工作台结果在本机复用，不重发模型；不代表全微信覆盖'})
         if include_links:self.publish_links()
         self.publish_accepted_actions()
-        return {'processed_total':count,'findings':len(rows),'topics':len(topics),'knowledge':sum(r['kind']=='knowledge' for r in rows),'profile':sum(r['kind']=='profile' for r in rows)}
+        return {'processed_total':count,'findings':findings,'topics':len(topics),'knowledge':knowledge,'profile':profile}
 
     def publish_accepted_actions(self):
         if not hasattr(self.store,'events'):return
@@ -433,36 +444,36 @@ class RadarPipeline:
     def publish_links(self, *, public_filter=None):
         # Local URL statistics use all actually cached messages in task scope,
         # not a model's guessed popularity. Never read XML auth/token fields.
-        with self.store.knowledge.db() as db:
-            rows=db.execute("SELECT id,hash,body,title,modified,provenance FROM documents WHERE source='wechat' AND kind='wechat' AND modified>=?",(self.since,)).fetchall()
         counts={};link_rows=[];seen=set()
-        for row in rows:
-            doc=dict(row);p=json.loads(doc['provenance']);chat=p.get('chatroom_id','')
-            if not chat.endswith('@chatroom'):continue
-            body=doc['body'];urls=[];share_title=''
-            if '<msg' in body or '<?xml' in body:
-                try:
-                    root=ET.fromstring(body[body.index('<'):]);urls=[(n.text or '').strip() for n in root.iter() if n.tag in ('url','shareurl')];share_title=next(((n.text or '').strip() for n in root.iter() if n.tag=='title'),'')
-                except (ET.ParseError,ValueError):continue
-            else:urls=re.findall(r'https?://[^\s<>"\]]+',body)
-            for url in dict.fromkeys(urls):
-                url=url.rstrip('。！？，、,.)')
-                try:u=urlsplit(url)
-                except ValueError:continue
-                if u.scheme not in ('http','https') or not u.hostname or u.username or u.password:continue
-                if re.search(r'token|credential|password|secret|authkey|encryptkey',u.query,re.I):continue
-                if 'tenpay.com' in u.hostname or 'qlogo.cn' in u.hostname or '/mmsupport-' in u.path:continue
-                if public_filter is not None and not public_filter(doc,url):continue
-                raw_url=url if url in body else url.replace('&','&amp;')
-                start=body.find(raw_url)
-                if start<0:continue
-                pair=(doc['id'],url)
-                if pair in seen:continue
-                seen.add(pair)
-                link_rows.append((doc['id'],url,day(doc['modified']),share_title[:200] or u.hostname,chat,doc['title'].rsplit(' · ',2)[0],p.get('sender',''),p.get('local_id'),doc['modified'],doc['hash'],start,start+len(raw_url),raw_url,'http://127.0.0.1:8766/knowledge.html?'+urlencode({'document':doc['id'],'hash':doc['hash'],'start':start,'end':start+len(raw_url)})))
-                date=day(doc['modified']);v=counts.setdefault((date,url),{'ids':set(),'first':doc['modified'],'group':doc['title'].rsplit(' · ',2)[0]})
-                v['ids'].add(doc['id'])
-                if doc['modified']<v['first']:v['first']=doc['modified'];v['group']=doc['title'].rsplit(' · ',2)[0]
+        with self.store.knowledge.db() as db:
+            rows=db.execute("SELECT id,hash,body,title,modified,provenance FROM documents WHERE source='wechat' AND kind='wechat' AND modified>=?",(self.since,))
+            for row in rows:
+                doc=dict(row);p=json.loads(doc['provenance']);chat=p.get('chatroom_id','')
+                if not chat.endswith('@chatroom'):continue
+                body=doc['body'];urls=[];share_title=''
+                if '<msg' in body or '<?xml' in body:
+                    try:
+                        root=ET.fromstring(body[body.index('<'):]);urls=[(n.text or '').strip() for n in root.iter() if n.tag in ('url','shareurl')];share_title=next(((n.text or '').strip() for n in root.iter() if n.tag=='title'),'')
+                    except (ET.ParseError,ValueError):continue
+                else:urls=re.findall(r'https?://[^\s<>"\]]+',body)
+                for url in dict.fromkeys(urls):
+                    url=url.rstrip('。！？，、,.)')
+                    try:u=urlsplit(url)
+                    except ValueError:continue
+                    if u.scheme not in ('http','https') or not u.hostname or u.username or u.password:continue
+                    if re.search(r'token|credential|password|secret|authkey|encryptkey',u.query,re.I):continue
+                    if 'tenpay.com' in u.hostname or 'qlogo.cn' in u.hostname or '/mmsupport-' in u.path:continue
+                    if public_filter is not None and not public_filter(doc,url):continue
+                    raw_url=url if url in body else url.replace('&','&amp;')
+                    start=body.find(raw_url)
+                    if start<0:continue
+                    pair=(doc['id'],url)
+                    if pair in seen:continue
+                    seen.add(pair)
+                    link_rows.append((doc['id'],url,day(doc['modified']),share_title[:200] or u.hostname,chat,doc['title'].rsplit(' · ',2)[0],p.get('sender',''),p.get('local_id'),doc['modified'],doc['hash'],start,start+len(raw_url),raw_url,'http://127.0.0.1:8766/knowledge.html?'+urlencode({'document':doc['id'],'hash':doc['hash'],'start':start,'end':start+len(raw_url)})))
+                    date=day(doc['modified']);v=counts.setdefault((date,url),{'ids':set(),'first':doc['modified'],'group':doc['title'].rsplit(' · ',2)[0]})
+                    v['ids'].add(doc['id'])
+                    if doc['modified']<v['first']:v['first']=doc['modified'];v['group']=doc['title'].rsplit(' · ',2)[0]
         with self.db() as db:
             db.execute('DELETE FROM trending_urls')
             db.execute('DELETE FROM radar_links')
@@ -665,6 +676,7 @@ title 最多 150 字，summary 最多 2000 字，tags 最多 10 个且每个最�
                 (run_id,clock(),encoded({'message':error,**diagnostics}),error_kind))
             return ('cancelled' if cancel.is_set() else 'timeout' if expired else 'partial' if processed or waiting or error_kind=='model_timeout' else 'failed'),None,encoded({'completion':{'type':'continuation' if waiting else 'failed','phase':phase,'processed':processed,'remaining_count':None,'remaining_scope':'起点之后未完成消息；已保存检查点保留','reason_code':error_kind,'reason':'模型繁忙，本批未发送，下轮续跑' if waiting else '本轮分析未完成，请按原错误原因核对'},'processed':processed,'has_more':True,'error':error,'error_kind':error_kind,**diagnostics,'batches':batches,'quarantined':quarantined,'since':self.since,'format':dict(self.format_stats),'dropped_items':dict(self.dropped_items)})
         finally:
+            self._backlog=None
             atomic(self.root/'model-status.json',{'state':'error' if error else 'waiting' if more else 'ready','checked_at':clock(),'model':config['model'],'phase':error or '保留待处理消息，下次续跑' if error or more else '本范围已处理'})
             with self.db() as db:db.execute('INSERT INTO scan_log(scan_ts,scan_date,scan_type,status,message,messages_count,duration_ms,error_kind) VALUES(?,?,?,?,?,?,?,?)',
                 (int(time.time()),day(clock()),'radar','error' if error else 'partial' if more or quarantined or cancel.is_set() or time.monotonic()>=deadline else 'ok',(error or '逐批分析并验证出处；处理 '+str(processed)+' 条 · '+str(batches)+' 批')+('；引用超量已截断 '+str(self.truncated_findings)+' 条结果共 '+str(self.truncated_refs)+' 个引用' if getattr(self,'truncated_findings',0) else '')+('；丢弃无效条目 '+str(sum(getattr(self,'dropped_items',{}).values()))+' 条' if getattr(self,'dropped_items',{}) else '')+('；已隔离 '+str(quarantined)+' 条' if quarantined else ''),processed,int((time.monotonic()-started)*1000),error_kind or ('quarantined' if quarantined else '')))

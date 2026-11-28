@@ -95,7 +95,78 @@ def bind_history_refs(pipeline, existing, material, refs):
                     refs['h' + str(len(refs))] = value
 
 
-def persist_candidate(pipeline, candidate, snaps, producer_key, existing):
+def reanalysis_conflicts(pipeline, snaps):
+    matches={}
+    with pipeline.store.clues.db() as db:
+        for snap in snaps:
+            rows=db.execute("""SELECT t.id AS thread_id,x.id AS entry_id,e.key AS evidence_index,
+                json_extract(e.value,'$.document_id') AS document_id,json_extract(e.value,'$.hash') AS hash,
+                json_extract(e.value,'$.start') AS start,json_extract(e.value,'$.end') AS end
+                FROM threads t JOIN entries x ON x.thread_id=t.id,json_each(x.data,'$.evidence') e
+                WHERE EXISTS (SELECT 1 FROM json_each(t.data,'$.categories') c WHERE c.value='other')
+                AND NOT EXISTS (SELECT 1 FROM json_each(t.data,'$.categories') c WHERE c.value='business')
+                AND json_extract(e.value,'$.document_id')=? AND json_extract(e.value,'$.hash')=?
+                AND json_extract(e.value,'$.start')<=? AND json_extract(e.value,'$.end')>=?""",
+                (snap['document_id'],snap['hash'],snap['start'],snap['end'])).fetchall()
+            for row in rows:
+                value=dict(row);matches[tuple(value.values())]=value
+    return [matches[key] for key in sorted(matches)]
+
+
+def reanalysis_other_ids(pipeline, snaps):
+    return sorted({row['thread_id'] for row in reanalysis_conflicts(pipeline,snaps)})
+
+
+def persist_candidate(pipeline, candidate, snaps, producer_key, existing, *, reanalysis=False):
+    # An explicitly requested second pass must not inherit an old automatic
+    # "other" verdict through containment deduplication. Keep both records and
+    # require human review; the ordinary persistence path below stays unchanged.
+    assessment = candidate.get('business_assessment', {})
+    if reanalysis and assessment.get('eligible') is False:
+        code=assessment.get('reason_code') or 'BF_BUSINESS_BASIS'
+        reason=str(assessment.get('reason') or '未通过回补业务依据校验')
+        if not reason.startswith(code):reason=code+'：'+reason
+        assessment={**assessment,'reason_code':code,'reason':reason}
+        candidate={**candidate,'business_assessment':assessment,'reason':reason}
+        snaps=[{**s,'analysis':{**s.get('analysis',{}),'business_assessment':assessment}} for s in snaps]
+    request_review=candidate.get('_backfill_request_review')
+    if reanalysis and request_review:
+        # A downgraded non-business request is not a classification conflict.
+        # Do not discover its own pending other record as new frozen history
+        # on replay; its exact source/range key below is already stable.
+        conflicts=reanalysis_conflicts(pipeline,snaps) if 'business' in candidate['categories'] else []
+        ids=sorted({row['thread_id'] for row in conflicts})
+        code=assessment.get('reason_code') or request_review.get('reason_code') or 'BF_REQUEST_REVIEW'
+        review={**request_review,'reason_code':code,'old_other_ids':ids,'old_other_urls':['/clues.html?clue='+ident for ident in ids],
+                'frozen_conflicts':conflicts}
+        frozen=[{**snap,'analysis':{**snap.get('analysis',{}),'business_assessment':assessment,'reanalysis':review}} for snap in snaps]
+        payload={k:v for k,v in candidate.items() if k not in ('continuation','_backfill_request_review')}
+        payload.update(status='candidate',reason='指定历史重析；'+code+'；当前邀约有效性须人工核对：'+assessment.get('reason',request_review['reason']))
+        key='wechat-reanalysis-request:'+digest({'policy':pipeline.BUSINESS_POLICY,
+            'sources':sorted({(snap['document_id'],snap['hash']) for snap in snaps}),
+            'conflicts':conflicts or sorted((snap['document_id'],snap['hash'],snap['start'],snap['end']) for snap in snaps)})
+        return pipeline.store.clues._save(payload,frozen,producer_key=key)
+
+    if reanalysis and 'business' in candidate['categories'] and assessment.get('eligible') is True:
+        conflicts = reanalysis_conflicts(pipeline, snaps)
+        ids = sorted({row['thread_id'] for row in conflicts})
+        if ids:
+            urls = ['/clues.html?clue=' + ident for ident in ids]
+            review = {'state': 'needs_review', 'old_other_ids': ids, 'old_other_urls': urls,
+                      'validated_business_assessment': assessment, 'reason_code':'BF_HISTORY_OTHER_CONFLICT', 'reason':'历史other分类冲突须人工核对', 'frozen_conflicts': conflicts}
+            blocked = {'eligible': False, 'reason_code':'BF_HISTORY_OTHER_CONFLICT', 'reason': 'BF_HISTORY_OTHER_CONFLICT：历史分类冲突须人工核对', 'policy': pipeline.BUSINESS_POLICY}
+            frozen = [{**s, 'analysis': {**s.get('analysis', {}), 'business_assessment': blocked, 'reanalysis': review}} for s in snaps]
+            payload = {k: v for k, v in candidate.items() if k != 'continuation'}
+            payload.update(status='candidate', business_assessment=blocked,
+                           reason='BF_HISTORY_OTHER_CONFLICT；指定历史重析；原规则通过但历史分类冲突须人工核对；旧线索：' + ' '.join(urls))
+            # Identity is the matched frozen evidence and its original bounds,
+            # never the transient subquote, job/run or model-generated title.
+            key = 'wechat-reanalysis:' + digest({'policy': pipeline.BUSINESS_POLICY,
+                'sources': sorted({(s['document_id'], s['hash']) for s in snaps}), 'frozen_conflicts': conflicts})
+            return pipeline.store.clues._save(payload, frozen, producer_key=key)
+    if reanalysis and 'business' in candidate['categories'] and assessment.get('eligible') is True:
+        for target in existing:
+            if 'business' in target['categories'] and all(any(s['document_id'] == e['document_id'] and s['hash'] == e['hash'] and e['start'] <= s['start'] < s['end'] <= e['end'] for e in target['_proofs']) for s in snaps):return {'id': target['id'], 'duplicate': True}
     continuation = candidate.get('continuation')
     if continuation:
         target = next(c for c in existing if c['id'] == continuation['id'])
@@ -107,7 +178,7 @@ def persist_candidate(pipeline, candidate, snaps, producer_key, existing):
         # Preserve manual classification, verification, tracking and event links.
         # Pi's proposed latest state is visible in this appended evidence note.
         payload = {'id': target['id'], 'revision': target['revision'], 'note': candidate['summary'],
-                   'reason': 'Pi 对照已有线索识别的后续变化；保留既有分类与核对状态',
+                   'reason': (candidate.get('reason') or assessment.get('reason')) if reanalysis and assessment.get('eligible') is False else 'Pi 对照已有线索识别的后续变化；保留既有分类与核对状态',
                    **{k: before[k] for k in ('title', 'summary', 'relevance', 'categories', 'priority', 'kind', 'status', 'tracking')}}
         key = 'wechat-pi-update:' + digest({'id': target['id'], 'evidence': sorted(
             [(s['document_id'], s['hash'], s['start'], s['end']) for s in new])})

@@ -92,6 +92,7 @@ class Jobs:
                 started=datetime.fromisoformat(row['started_at']).timestamp()
             else:
                 rows=[r for r in db.execute('SELECT id,data FROM tasks') if json.loads(r['data']).get('kind')==('wechat_clues' if kind=='clues' else 'wechat_radar')]
+                if task_id:rows=[r for r in rows if r['id']==identity(task_id)]
                 if len(rows)!=1:raise ValueError('需要唯一已配置的微信来源任务')
                 tid=rows[0]['id'];task=json.loads(rows[0]['data'])
                 if not task.get('enabled'):raise ValueError('该微信来源任务已暂停，请在任务管理中启用')
@@ -106,7 +107,39 @@ class Jobs:
         task['execution_deadline_at']=started+task['timeout']
         return tid,task
 
+    def submit_backfill(self,payload):
+        # Same trusted loopback endpoint, but an explicit immutable manifest is
+        # allowed only for this background job. All execution settings come from
+        # the existing enabled WeChat clues task, never from this request.
+        if set(payload)!={'kind','run_id','task_id','backfill_id','sources'}:raise ValueError('回补须绑定任务、运行编号、回补编号和来源清单')
+        rid=identity(payload['run_id']);tid=identity(payload['task_id'])
+        sources=payload['sources'];job_id=payload['backfill_id']
+        if not isinstance(sources,list) or not 1<=len(sources)<=200:raise ValueError('回补来源清单须为1至200个指定版本')
+        if not isinstance(job_id,str) or not job_id or len(job_id)>120:raise ValueError('回补任务编号无效')
+        frozen=json.loads(json.dumps(sources))
+        with self.lock,self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            previous=db.execute('SELECT * FROM jobs WHERE id=?',(rid,)).fetchone()
+            if previous:
+                before=json.loads(previous['task'])
+                if previous['kind']!='backfill' or previous['task_id']!=tid or before.get('_backfill_id')!=job_id or before.get('_backfill_sources')!=frozen:raise ValueError('运行编号已绑定不同的回补清单或任务')
+                return self.receipt(previous)
+            configured,task=self.task('clues',task_id=tid)
+            if configured!=tid:raise ValueError('回补未绑定已配置的微信线索任务')
+            task={**task,'_backfill_id':job_id,'_backfill_sources':frozen,'_backfill_task_id':tid}
+            active=db.execute("SELECT * FROM jobs WHERE kind='backfill' AND status IN ('queued','running') ORDER BY rowid LIMIT 1").fetchone()
+            if active:
+                before=json.loads(active['task'])
+                if active['task_id']!=tid or any(before.get(k)!=task.get(k) for k in ('_backfill_id','_backfill_sources','profile_id','timeout','body')):raise ValueError('已有另一回补批次运行，请等待其回执')
+                raise ValueError('回补已有批次运行，请读取其回执；下一批须等本批结束并使用新的运行编号')
+            config=self.model(task)
+            binding=self.runtime.source.clues.backfill_binding(tid,task,config)
+            self.runtime.source.clues.queue_backfill(job_id,frozen,config,binding=binding)
+            db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?)',(rid,'backfill',tid,json.dumps(task,ensure_ascii=False),'queued',stamp(),None,None,None,''))
+        return self.get(rid)
+
     def submit(self, payload):
+        if isinstance(payload,dict) and payload.get('kind')=='backfill':return self.submit_backfill(payload)
         if not isinstance(payload,dict) or set(payload)-{'kind','run_id','task_id'} or payload.get('kind') not in ('clues','radar','source_events'):
             raise ValueError('只能触发已配置的微信来源任务，不接受模型、命令或范围覆盖')
         if bool(payload.get('run_id'))!=bool(payload.get('task_id')):raise ValueError('调度编号与任务编号须同时提供')
@@ -199,7 +232,7 @@ class Jobs:
             with self.lock,self.db() as db:
                 rows=db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY rowid").fetchall()
                 if not rows:continue
-                row=rows[0]
+                row=next((item for item in rows if item['kind']!='backfill'),rows[0])
                 if row['kind']=='clues' and len(rows)>1 and self.radar_backlog():
                     row=next((r for r in rows if r['kind']=='radar'),row)
                 cancel=threading.Event();self.cancel[row['id']]=cancel
@@ -218,7 +251,7 @@ class Jobs:
         task=json.loads(row['task'])
         # Legacy jobs use creation as the start of the same total wall clock ceiling.
         expires=task.get('execution_deadline_at',datetime.fromisoformat(row['created_at']).timestamp()+task['timeout'])
-        if row['kind'] in ('clues','radar'):
+        if row['kind'] in ('clues','radar','backfill'):
             remaining=min(task['timeout'],expires+QUEUE_WAIT_LIMIT-time.time())
         else:
             remaining=min(task['timeout'],expires-time.time())
@@ -233,6 +266,9 @@ class Jobs:
             deadline=min(deadline,started+CLUE_SHARE_SECONDS)
         if time.monotonic()>=deadline:
             return 'timeout',None,json.dumps({'state':'准备模型期间绝对期限已到，本批未发送','error_kind':'queue_expired','has_more':True,'format':{},'dropped_items':{}},ensure_ascii=False)
+        if row['kind']=='backfill':
+            self.runtime.source.clues.check_backfill_binding(task['_backfill_id'],self.runtime.source.clues.backfill_binding(row['task_id'],task,config))
+            return self.runtime.source.clues.analyze_backfill(row['id'],task,cancel,config,deadline,task['_backfill_id'])
         if row['kind']=='source_events':return self.orchestra.execute(row['id'],task,cancel,config,deadline)
         processors=getattr(self.runtime,'orchestration_processors',None)
         native=False
@@ -351,8 +387,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self.trusted(True):return self.reply(403,{'error':'来源写请求须来自本机并携带来源标识'})
         try:
             length=int(self.headers.get('Content-Length','0'))
-            if not 0<length<=4096:raise ValueError('请求大小无效')
+            if not 0<length<=65536:raise ValueError('请求大小无效')
             payload=json.loads(self.rfile.read(length));path=urlsplit(self.path).path;jobs=self.server.jobs
+            if length>4096 and (path!='/api/source/run' or not isinstance(payload,dict) or payload.get('kind')!='backfill'):raise ValueError('请求大小无效')
             if path=='/api/source/run':return self.reply(202,jobs.submit(payload))
             if path=='/api/source/capture' and payload=={}:
                 jobs.runtime.knowledge.capture.start();return self.reply(202,jobs.runtime.knowledge.capture.status())

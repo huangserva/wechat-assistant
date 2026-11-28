@@ -114,6 +114,10 @@ class SelectiveClues(CluePipeline):
         if self.event==9:return []
         return super().pending(*args,**kwargs)
 
+    def scoped_pending(self,run_id,*args,**kwargs):
+        if self.event==9:return run_id,[]
+        return super().scoped_pending(run_id,*args,**kwargs)
+
     def call_pi(self,identity,prompt,cancel,config,deadline,system_prompt=None):
         scope={3:'仅识别business商单；保留上述全部商单归属规则、原文证据与recipient_refs要求。不得输出其他分类。',
                5:'仅识别topics具体热点话题。不得输出其他分类。',
